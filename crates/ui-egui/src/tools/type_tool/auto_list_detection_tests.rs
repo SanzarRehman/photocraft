@@ -3,7 +3,7 @@
 //! marker instead of text, and Enter carries the list on; off, the same keys stay text.
 
 use photocraft_doc::LayerId;
-use photocraft_doc::text::{ListKind, ParagraphList};
+use photocraft_doc::text::{ListStyle, Numbering};
 use serde_json::json;
 
 use super::paragraph_list_at;
@@ -34,7 +34,7 @@ fn type_chars(app: &mut PhotocraftApp, s: &str) {
 }
 
 /// The layer's text and the list style of each of its paragraphs.
-fn paragraphs(app: &PhotocraftApp, id: LayerId) -> (String, Vec<Option<ParagraphList>>) {
+fn paragraphs(app: &PhotocraftApp, id: LayerId) -> (String, Vec<Option<ListStyle>>) {
     let t = super::text_layer(&app.session.active().unwrap().doc, id).expect("a type layer");
     let lists = photocraft_text::layout::split_paragraphs(&t.text).into_iter().map(|p| paragraph_list_at(t, p.start)).collect();
     (t.text.clone(), lists)
@@ -49,15 +49,19 @@ fn drawn(app: &mut PhotocraftApp, id: LayerId) -> (usize, usize) {
 #[test]
 fn list_triggers_become_markers_and_enter_continues_the_list() {
     for (typed, text, kind) in [
-        ("1. a\nb", "a\nb", ListKind::Numbered),
-        ("a) x\ny", "x\ny", ListKind::Lettered),
-        ("* x\nz", "x\nz", ListKind::Bullet('*')),
-        ("- x\nz", "x\nz", ListKind::Bullet('-')),
+        ("1. a\nb", "a\nb", ListStyle::numbered(Numbering::Decimal, ".")),
+        ("a) x\ny", "x\ny", ListStyle::numbered(Numbering::LowerAlpha, ")")),
+        ("* x\nz", "x\nz", ListStyle::bullet("*")),
+        ("- x\nz", "x\nz", ListStyle::bullet("-")),
     ] {
         let (mut app, id) = new_layer(true);
         type_chars(&mut app, typed);
-        let item = Some(ParagraphList { kind, tier: 0 });
-        assert_eq!(paragraphs(&app, id), (text.to_string(), vec![item, item]), "{typed:?}: the marker is not text, and the next paragraph is an item too");
+        let item = Some(kind);
+        assert_eq!(
+            paragraphs(&app, id),
+            (text.to_string(), vec![item.clone(), item]),
+            "{typed:?}: the marker is not text, and the next paragraph is an item too"
+        );
         let (glyphs, carets) = drawn(&mut app, id);
         assert!(glyphs > carets, "{typed:?}: the markers are drawn without caret stops ({glyphs} glyphs, {carets} caret stops)");
     }
@@ -78,7 +82,7 @@ fn a_style_chosen_at_the_caret_before_the_trigger_applies_to_the_item_text() {
     type_chars(&mut app, "1.");
     assert!(super::super::insertion_style::step_baseline_shift(&mut app, 5.0), "a pending baseline shift at the caret");
     type_chars(&mut app, " x");
-    assert_eq!(paragraphs(&app, id), ("x".to_string(), vec![Some(ParagraphList { kind: ListKind::Numbered, tier: 0 })]));
+    assert_eq!(paragraphs(&app, id), ("x".to_string(), vec![Some(ListStyle::numbered(Numbering::Decimal, "."))]));
     let t = super::text_layer(&app.session.active().unwrap().doc, id).expect("a type layer");
     assert!(t.char_runs().iter().all(|r| r.len == 0 || r.style.baseline_shift_pt > 4.0), "the item's text keeps the chosen shift");
 }
@@ -87,7 +91,7 @@ fn a_style_chosen_at_the_caret_before_the_trigger_applies_to_the_item_text() {
 fn one_step_back_in_the_session_undoes_the_conversion_to_the_typed_characters() {
     let (mut app, id) = new_layer(true);
     type_chars(&mut app, "1. ");
-    assert_eq!(paragraphs(&app, id), (String::new(), vec![Some(ParagraphList { kind: ListKind::Numbered, tier: 0 })]));
+    assert_eq!(paragraphs(&app, id), (String::new(), vec![Some(ListStyle::numbered(Numbering::Decimal, "."))]));
     let session = app.ui.text_edit.as_ref().expect("editing").session.clone();
     app.run("type.editStep", json!({"session": session, "direction": "back"})).unwrap();
     assert_eq!(paragraphs(&app, id), ("1. ".to_string(), vec![None]), "the list and its characters swap in one step");

@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use parley::{FontData, FontFamily, FontFeatures, FontStyle, FontVariations, FontWeight, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
 use photocraft_doc::TextLayer;
-use photocraft_doc::text::{Caps, CharStyle, FontBaseline, Kerning, ListKind, Orientation, ParagraphList, ParagraphStyle, TextShape};
+use photocraft_doc::text::{Caps, CharStyle, FontBaseline, Kerning, Orientation, ParagraphStyle, TextShape};
 use skrifa::raw::types::Tag;
 
 use crate::fonts::FontDb;
@@ -37,6 +37,7 @@ pub(crate) use area::AREA_PASSES;
 pub use navigate::{byte_index, char_index, hit_char, line_edge, line_index, line_step, text_point_inside, text_point_on_line, word_boundary};
 use paragraphs::next_tab_stop;
 pub use paragraphs::{DEFAULT_TAB_STOP_PT, split_paragraphs};
+pub(crate) use shaping::adopt_postscript_face;
 use shaping::{Para, resolve_run_styles, running_starts, small_caps_modes};
 use style::SmallCapsMode;
 pub(crate) use style::effective_horizontal_scale;
@@ -120,15 +121,12 @@ pub struct LineInfo {
     /// Visual extent along the baseline.
     pub x0: f32,
     pub x1: f32,
-    /// Where the line's list marker ends, after the space it hangs; `None` for a line without a marker. The caret of an
-    /// empty list item is there.
-    pub marker_end: Option<f32>,
-    /// The list marker drawn at the start of the line as typed ("1. ", "b) ", "• "); empty for a line that starts no
-    /// list item. It is not part of the layer text, which `range` indexes.
-    pub marker: String,
     pub ascent: f32,
     pub descent: f32,
     pub paragraph: usize,
+    /// Where the caret goes on a line with no caret stops when that is not its end: in an empty
+    /// list item, beside its marker on the text's side (#6725). `None` on other lines.
+    pub empty_caret_x: Option<f32>,
 }
 
 /// A grapheme cluster (caret stops, hit testing, selection), in line space.
@@ -274,9 +272,13 @@ impl TextLayout {
         let li = self.lines.iter().position(|l| offset >= l.range.start && offset <= l.range.end).unwrap_or(self.lines.len().saturating_sub(1));
         match self.lines.get(li) {
             Some(l) => {
-                let after = self.clusters.iter().filter(|c| c.line == li && c.range.end == offset).map(|c| if c.rtl { c.x } else { c.x + c.advance }).next();
-                let empty_item = || self.clusters.iter().all(|c| c.line != li).then_some(l.marker_end).flatten();
-                let x = after.or_else(empty_item).unwrap_or(l.x1);
+                let x = self
+                    .clusters
+                    .iter()
+                    .filter(|c| c.line == li && c.range.end == offset)
+                    .map(|c| if c.rtl { c.x } else { c.x + c.advance })
+                    .next()
+                    .unwrap_or(l.empty_caret_x.unwrap_or(l.x1));
                 let (top, bottom) = span(l);
                 (x, top, bottom)
             }
@@ -376,16 +378,20 @@ impl Layouter {
             box_rect,
             path_range: crate::warp::path_range_length(&t.shape).map(|n| n.min(f32::MAX as f64) as f32),
             area,
+            whole_pixel: (!t.fractional_widths).then(|| document_pixel(&t.transform, vertical)),
         };
         let mut flow = Flow::default();
-        let mut list = None;
-        for (pi, prange) in split_paragraphs(&t.text).into_iter().enumerate() {
+        let pranges = split_paragraphs(&t.text);
+        let pstyles: Vec<&ParagraphStyle> = pranges.iter().map(|r| &paras[run_index_at(&para_starts, r.start)].style).collect();
+        let numbers = photocraft_doc::text::list_numbers(&pstyles);
+        for (pi, prange) in pranges.iter().enumerate() {
             if flow.stop {
                 break;
             }
-            let ps = paras[run_index_at(&para_starts, prange.start)].style.clone();
-            let marker = list_marker(ps.list, &mut list);
-            self.layout_paragraph(fonts, &mut out, &mut flow, Para::new(&env, fonts, pi, prange, ps, &marker));
+            let ps = pstyles[pi].clone();
+            // The marker text of this paragraph only, once it is known to be laid out.
+            let marker = ps.list.as_ref().map(|l| l.marker_text(numbers.get(pi).copied().unwrap_or(0))).unwrap_or_default();
+            self.layout_paragraph(fonts, &mut out, &mut flow, Para::new(&env, fonts, pi, prange.clone(), ps, &marker));
         }
         out.styles = styles;
         out.run_starts = run_starts;
@@ -423,37 +429,6 @@ impl Layouter {
     }
 }
 
-/// The marker drawn before the first line of a paragraph with list style `item`: "1. " and "a) " count the paragraphs
-/// of one kind in a row, a bullet repeats its character. `previous` is the list kind and count of the paragraph before,
-/// and becomes this one's.
-fn list_marker(item: Option<ParagraphList>, previous: &mut Option<(ListKind, usize)>) -> String {
-    let Some(item) = item else {
-        *previous = None;
-        return String::new();
-    };
-    let n = match *previous {
-        Some((kind, n)) if kind == item.kind => n.saturating_add(1),
-        _ => 1,
-    };
-    *previous = Some((item.kind, n));
-    match item.kind {
-        ListKind::Numbered => format!("{n}. "),
-        ListKind::Lettered => format!("{}) ", list_letters(n)),
-        ListKind::Bullet(c) => format!("{c} "),
-    }
-}
-
-/// Item `n` (from 1) of a lettered list: a to z, then aa, ab, …
-fn list_letters(mut n: usize) -> String {
-    let mut letters = Vec::new();
-    while n > 0 {
-        n -= 1;
-        letters.push(char::from(b'a' + (n % 26) as u8));
-        n /= 26;
-    }
-    letters.into_iter().rev().collect()
-}
-
 /// What a layout run shares between its paragraphs.
 struct Env<'a> {
     text: &'a str,
@@ -472,6 +447,19 @@ struct Env<'a> {
     /// `None` keeps legacy alignment around the start anchor (an alignment span of zero).
     path_range: Option<f32>,
     area: Option<crate::area::AreaShape>,
+    /// Set when [`TextLayer::fractional_widths`] is off: one document pixel along the lines, in
+    /// text-space pixels, the step characters' spacing is rounded to (with the exceptions listed
+    /// on that field).
+    whole_pixel: Option<f32>,
+}
+
+/// One document pixel along the lines of text under `transform`, in text-space pixels: 1 where
+/// the transform has no usable scale.
+fn document_pixel(transform: &photocraft_geom::Affine, vertical: bool) -> f32 {
+    let [a, b, c, d, _, _] = transform.m;
+    let scale = if vertical { c.hypot(d) } else { a.hypot(b) };
+    let px = (1.0 / scale) as f32;
+    if px.is_finite() && px > 0.0 { px } else { 1.0 }
 }
 
 impl Env<'_> {
@@ -501,7 +489,7 @@ struct Slot {
 }
 
 #[cfg(test)]
-#[path = "list_marker_tests.rs"]
+#[path = "layout/list_marker_typed_tests.rs"]
 mod list_marker_tests;
 
 #[cfg(test)]

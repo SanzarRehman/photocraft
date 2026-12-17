@@ -296,16 +296,15 @@ pub(super) fn start_list(app: &mut PhotocraftApp, caret: usize) -> Option<usize>
     let start = t.text.get(..end)?.rfind(['\n', '\r']).map_or(0, |i| i + 1);
     let typed = t.text.get(start..end)?;
     let list = match typed {
-        "1. " => "numbered",
-        "a) " => "lettered",
-        "* " | "- " => "bullet",
+        "1. " => json!({"numbering": "decimal", "suffix": "."}),
+        "a) " => json!({"numbering": "lowerAlpha", "suffix": ")"}),
+        "* " | "- " => json!({"bullet": typed.get(..1)?}),
         _ => return None,
     };
     // In a paragraph that already is a list item the characters stay.
     if paragraph_list_at(t, start).is_some() {
         return None;
     }
-    let bullet = typed.chars().next()?.to_string();
     // A style chosen at the caret is for the item's text, which starts where the removed characters did.
     let pending = super::insertion_style::pending(app).cloned();
     let first = caret.checked_sub(typed.chars().count())?;
@@ -313,7 +312,7 @@ pub(super) fn start_list(app: &mut PhotocraftApp, caret: usize) -> Option<usize>
     let params = json!({
         "layer": ed.layer,
         "replace": {"start": first, "end": caret, "text": ""},
-        "paragraph": {"list": list, "listBullet": bullet},
+        "paragraph": {"list": list},
         "coalesce": ed.session,
     });
     crate::type_transform::finish(app);
@@ -335,14 +334,14 @@ pub(super) fn start_list(app: &mut PhotocraftApp, caret: usize) -> Option<usize>
 }
 
 /// The list style of the paragraph that starts at byte `start` of `t`.
-fn paragraph_list_at(t: &TextLayer, start: usize) -> Option<photocraft_doc::text::ParagraphList> {
+fn paragraph_list_at(t: &TextLayer, start: usize) -> Option<photocraft_doc::text::ListStyle> {
     let mut at = 0usize;
     let mut list = None;
     for r in t.paragraph_runs() {
         if at > start {
             break;
         }
-        list = r.style.list;
+        list = r.style.list.clone();
         at = at.saturating_add(r.len);
     }
     list

@@ -326,13 +326,13 @@ fn style_options_take_a_family_with_the_style_picked_under_it() {
 fn paragraph_styles_refuse_bad_list_keys() {
     let (mut s, _) = session("One");
     let before = s.active().unwrap().doc.text_styles.clone();
-    for attrs in [json!({"list": "Numbered"}), json!({"list": "bullet", "listBullet": "\n"}), json!({"list": "bullet", "listBullet": " "})] {
+    for attrs in [json!({"list": "Numbered"}), json!({"list": {"bullet": "\n"}}), json!({"list": {"bullet": ""}})] {
         let new = s.execute("type.paragraphStyle.new", json!({"fromSelection": false, "attrs": attrs.clone()}));
         assert!(new.is_err(), "{attrs}");
         let set = s.execute("type.paragraphStyle.set", json!({"id": 0, "attrs": attrs.clone()}));
         assert!(set.is_err(), "{attrs}");
     }
     assert_eq!(s.active().unwrap().doc.text_styles, before);
-    let ok = s.execute("type.paragraphStyle.new", json!({"fromSelection": false, "attrs": {"list": "bullet", "listBullet": "*"}}));
+    let ok = s.execute("type.paragraphStyle.new", json!({"fromSelection": false, "attrs": {"list": {"bullet": "*"}}}));
     assert!(ok.is_ok());
 }

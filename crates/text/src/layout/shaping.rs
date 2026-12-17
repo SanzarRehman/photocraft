@@ -19,6 +19,10 @@ use super::{Env, FORCED_LINE_BREAK, Flow, LRM, RLM, RunBrush, Slot, VClass};
 use crate::fonts::FontDb;
 use crate::layout::DEFAULT_TAB_STOP_PT;
 
+/// The space between a list marker and the paragraph's text (a figure space, about an en wide).
+/// No break is allowed after it (see `Para::shape`), which would leave the marker alone on its line.
+const LIST_MARKER_GAP: char = '\u{2007}';
+
 /// The character styles of `runs`, with families resolved (PostScript names from PSDs, unknown
 /// families) and drawn the way they are laid out.
 pub(super) fn resolve_run_styles(fonts: &mut FontDb, runs: &[photocraft_doc::text::TextRun]) -> Vec<CharStyle> {
@@ -38,7 +42,7 @@ pub(super) fn resolve_run_styles(fonts: &mut FontDb, runs: &[photocraft_doc::tex
 }
 
 /// A style naming a PostScript face the family doesn't carry takes the family the face resolves to.
-fn adopt_postscript_face(fonts: &mut FontDb, s: &mut CharStyle) {
+pub(crate) fn adopt_postscript_face(fonts: &mut FontDb, s: &mut CharStyle) {
     let Some(ps) = s.postscript_name.clone() else {
         return;
     };
@@ -80,8 +84,9 @@ pub(super) fn small_caps_modes(fonts: &mut FontDb, styles: &[CharStyle]) -> Vec<
 /// The text handed to the shaper for one paragraph.
 struct ParaText {
     ptext: String,
-    /// How many bytes of `ptext` come before the paragraph's own text: its direction mark and drawn list marker.
-    prefix_len: usize,
+    /// How many bytes of `ptext` come before the paragraph's own text: its direction mark and the marker as drawn (its
+    /// digits can be longer than the characters typed).
+    lead_len: usize,
     /// Ranges in `ptext` for lowercase characters rendered as synthetic small caps. They have the
     /// same UTF-8 length as their uppercase form, so the layer's byte-based run and caret offsets
     /// remain unchanged.
@@ -138,7 +143,7 @@ fn paragraph_text(env: &Env<'_>, mark: &str, marker: &str, range: &Range<usize>,
             push_cased(&mut ptext, &mut synthetic_small_caps, ch, first, synthetic, env.k);
         }
     }
-    let prefix_len = ptext.len();
+    let lead_len = ptext.len();
     for (i, ch) in content.char_indices() {
         // A forced line break ends the line but not the paragraph. The line breaker knows
         // it as a newline, which has the same length, so text offsets don't move.
@@ -168,7 +173,7 @@ fn paragraph_text(env: &Env<'_>, mark: &str, marker: &str, range: &Range<usize>,
         let synthetic = env.small_caps[si] == SmallCapsMode::Synthetic;
         push_cased(&mut ptext, &mut synthetic_small_caps, ch, &env.styles[si], synthetic, env.k);
     }
-    ParaText { ptext, prefix_len, synthetic_small_caps, tabs, remap }
+    ParaText { ptext, lead_len, synthetic_small_caps, tabs, remap }
 }
 
 /// Whether a style in text `range` draws digits other than as typed.
@@ -363,14 +368,13 @@ pub(super) struct Para<'a> {
     pub(super) ps: ParagraphStyle,
     pub(super) start: usize,
     pub(super) content_end: usize,
-    /// What the shaper sees before the paragraph's text: its direction mark, then its list marker as drawn. Neither has
-    /// caret stops.
-    pub(super) prefix: String,
-    /// The length of the direction mark that starts `prefix`: it draws nothing. The list marker after it is drawn.
-    pub(super) mark_len: usize,
-    /// The paragraph's list marker as typed ("1. ", "• "), before the digits and caps it is drawn with; empty when it
-    /// is no list item.
-    pub(super) list_marker: String,
+    /// The direction mark leading the paragraph text, if any.
+    pub(super) prefix: &'static str,
+    /// The list marker after it (#6725), with its gap; empty when the paragraph is no list item.
+    /// It is drawn, but it is not part of the layer's text: no caret stops in it.
+    marker: String,
+    /// Where the layer's text starts in `ptext`.
+    lead_len: usize,
     ptext: String,
     synthetic_small_caps: Vec<(Range<usize>, f32)>,
     /// Offsets in the paragraph text of the spaces standing in for tabs.
@@ -395,22 +399,30 @@ pub(super) struct Para<'a> {
 }
 
 impl<'a> Para<'a> {
-    /// The paragraph at `range`, led by `marker`: its list marker ("1. ", "• "), or empty when it is no list item.
     pub(super) fn new(env: &'a Env<'a>, fonts: &FontDb, index: usize, range: Range<usize>, ps: ParagraphStyle, marker: &str) -> Self {
         let k = env.k;
         let content_end = strip_break(env.text, &range);
-        let mark: &'static str = match ps.direction {
-            // Drawn Indic digits, or a lettered marker ("a) ") put ahead of the text, would count as the
-            // first left-to-right letter: keep the typed text's direction.
-            TextDirection::Auto if (!marker.is_empty() || restyles_digits(env, &range)) && crate::digits::starts_rtl(&env.text[range.start..content_end]) => {
-                RLM
+        // A marker loaded from a document is not checked: line breaks and other control
+        // characters would break the line or be shaped as glyphs, so they are left out.
+        let marker: String = marker.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')).collect();
+        let marker = if marker.is_empty() { String::new() } else { format!("{marker}{LIST_MARKER_GAP}") };
+        let prefix = match ps.direction {
+            // A marker of letters ("a)") would set the paragraph's direction: the text sets it.
+            TextDirection::Auto if !marker.is_empty() => {
+                if crate::digits::starts_rtl(&env.text[range.start..content_end]) {
+                    RLM
+                } else {
+                    LRM
+                }
             }
+            // Drawn Indic digits would count as the first left-to-right letter: keep the typed
+            // text's direction.
+            TextDirection::Auto if restyles_digits(env, &range) && crate::digits::starts_rtl(&env.text[range.start..content_end]) => RLM,
             TextDirection::Auto => "",
             TextDirection::Ltr => LRM,
             TextDirection::Rtl => RLM,
         };
-        let ParaText { ptext, prefix_len, synthetic_small_caps, tabs, remap } = paragraph_text(env, mark, marker, &range, content_end);
-        let prefix = ptext[..prefix_len].to_string();
+        let ParaText { ptext, lead_len, synthetic_small_caps, tabs, remap } = paragraph_text(env, prefix, &marker, &range, content_end);
         // Scripts the loaded fonts may lack (Arabic, Japanese, …): a host serving a font for them
         // fetches it (`served`); it joins the fallback stack once it arrives.
         crate::served::request_for_text(&ptext);
@@ -431,8 +443,8 @@ impl<'a> Para<'a> {
             start: range.start,
             content_end,
             prefix,
-            mark_len: mark.len(),
-            list_marker: marker.to_string(),
+            marker,
+            lead_len,
             ptext,
             synthetic_small_caps,
             tabs,
@@ -459,13 +471,13 @@ impl<'a> Para<'a> {
         let env = self.env;
         let mut roman = Vec::new();
         if env.vertical {
-            // The drawn list marker first (the ranges stay sorted), set as its typed characters would be.
-            let st = self.first_style();
+            // The list marker is set in the paragraph's first style, as the text after it.
+            let st = &env.styles[self.si0];
             if !st.rotate_roman {
                 let px = st.size_pt * env.k;
-                for (i, ch) in self.marker().char_indices() {
+                for (i, ch) in self.text_of(self.prefix.len()..self.lead()).char_indices() {
                     if upright_roman(ch) && !ch.is_whitespace() {
-                        let at = self.mark_len + i;
+                        let at = self.prefix.len() + i;
                         roman.push((at..at + ch.len_utf8(), st.tracking / 1000.0 * px, px, self.si0));
                     }
                 }
@@ -489,23 +501,24 @@ impl<'a> Para<'a> {
         roman
     }
 
-    /// The drawn list marker in the shaped text: the prefix after the direction mark.
-    fn marker(&self) -> &str {
-        self.prefix.get(self.mark_len..).unwrap_or("")
-    }
-
     pub(super) fn first_style(&self) -> &'a CharStyle {
         &self.env.styles[self.si0]
     }
 
+    /// Where the layer's text starts in the paragraph text: after the direction mark and the
+    /// list marker, which are ours.
+    pub(super) fn lead(&self) -> usize {
+        self.lead_len
+    }
+
     /// Text offset of the paragraph text's byte `o`, as the layer's text offset.
     pub(super) fn map_offset(&self, o: usize) -> usize {
-        (self.start + self.remap.to_content(o, self.prefix.len())).min(self.content_end)
+        (self.start + self.remap.to_content(o, self.lead())).min(self.content_end)
     }
 
     /// The paragraph text offset of the layer text offset `t` (inside this paragraph).
     fn to_ptext(&self, t: usize) -> usize {
-        self.remap.to_ptext(t - self.start, self.prefix.len())
+        self.remap.to_ptext(t - self.start, self.lead())
     }
 
     /// The paragraph text up to the end of the run piece at text range `range`.
@@ -548,25 +561,27 @@ impl<'a> Para<'a> {
             b.push_default(StyleProperty::OverflowWrap(parley::style::OverflowWrap::BreakWord));
         }
         b.set_line_break_override(Some(IDEOGRAPHIC_SPACE_BREAKS));
-        // Vertical type sets the marker's characters upright or rotated as it sets the same characters typed. Without a
-        // marker nothing is pushed: an empty style range would leave the shaper an empty style run.
-        let marker = self.marker();
-        if !marker.is_empty() {
-            if env.vertical {
-                let piece = VerticalPiece { style: self.first_style(), run: self.si0, small_caps: env.small_caps[self.si0], start: self.mark_len };
-                piece.push_all(&mut b, marker);
-            } else if proportional_metrics(self.first_style()) {
-                push_proportional(&mut b, feature_list(self.first_style(), env.small_caps[self.si0]), self.mark_len, marker);
-            }
-        }
         for ri in self.si0..self.si_end {
             self.push_run_piece(&mut b, ri);
         }
+        // The list marker and its gap do not wrap: the line can break neither inside them nor
+        // between them and the text's first character (parley reads a break before a character from
+        // the wrap mode of the one before it). In a box narrower than the marker and that character,
+        // the marker overflows the box instead of standing alone on a line.
+        if !self.marker.is_empty() {
+            b.push(StyleProperty::TextWrapMode(parley::style::TextWrapMode::NoWrap), self.prefix.len()..self.lead());
+        }
+        // The list marker, in the paragraph's first style, stands upright or turns as that style
+        // sets its text.
+        if env.vertical && !self.marker.is_empty() {
+            let range = self.prefix.len()..self.lead();
+            let piece = VerticalPiece { style: &env.styles[self.si0], run: self.si0, small_caps: env.small_caps[self.si0], start: range.start };
+            piece.push_all(&mut b, self.text_of(range));
+        }
         // The direction mark is ours, not the text's: letter spacing (tracking, faux bold's
-        // widening) would give it an advance and start the paragraph late. The list marker keeps it,
-        // as the same characters typed would.
-        if self.mark_len > 0 {
-            b.push(StyleProperty::LetterSpacing(0.0), 0..self.mark_len);
+        // widening) would give it an advance and start the paragraph late.
+        if !self.prefix.is_empty() {
+            b.push(StyleProperty::LetterSpacing(0.0), 0..self.prefix.len());
         }
         for (range, size) in &self.synthetic_small_caps {
             b.push(StyleProperty::FontSize(*size), range.clone());
