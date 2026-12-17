@@ -13,6 +13,31 @@ pub(super) fn sync_rulers(app: &mut PhotocraftApp) {
     }
 }
 
+/// The Actions panel's set folders are kept across restarts (#10585) in `collapsedActionSets`, by set name. A folder
+/// the panel closes or opens (by the user, or opened to show a recording) is written there; a change of the
+/// preference from elsewhere (`prefs.set`, a reset, another instance's save) is shown in the panel.
+pub(super) fn sync_action_sets(app: &mut PhotocraftApp) {
+    let shown = app.ui.actions.panel.settings.collapsed_sets.clone();
+    if let Some((_, matched)) = &app.prefs_rt.action_sets_state
+        && *matched != shown
+    {
+        let closed: Vec<String> = shown.iter().filter(|set| !matched.contains(set)).cloned().collect();
+        let opened: Vec<String> = matched.iter().filter(|set| !shown.contains(set)).cloned().collect();
+        app.session.prefs.edit(|p| {
+            for set in closed {
+                p.collapsed_action_sets.insert(set, true);
+            }
+            for set in &opened {
+                p.collapsed_action_sets.remove(set);
+            }
+        });
+    } else if app.prefs_rt.action_sets_state.as_ref().map(|(rev, _)| *rev) != Some(app.session.prefs.rev()) {
+        let saved: Vec<String> = app.session.prefs().collapsed_action_sets.iter().filter(|(_, collapsed)| **collapsed).map(|(set, _)| set.clone()).collect();
+        app.ui.actions.panel.settings.collapsed_sets = saved;
+    }
+    app.prefs_rt.action_sets_state = Some((app.session.prefs.rev(), app.ui.actions.panel.settings.collapsed_sets.clone()));
+}
+
 /// View › Rulers was toggled: remember it for the next launch (Photoshop keeps the last state).
 pub(crate) fn remember_rulers(app: &mut PhotocraftApp, on: bool) {
     if app.session.prefs().units_and_rulers.show_rulers != on {
@@ -51,25 +76,48 @@ pub fn load(app: &mut PhotocraftApp) {
     app.sync_recent();
     // The store holds what was loaded; only a change from here on is handed to it.
     app.prefs_rt.saved_rev = app.session.prefs.rev();
+    // A set the stored Actions list no longer has keeps no folder state; this is handed to the store as a change.
+    photocraft_engine::preset_store::prune_missing_action_set_preferences(&mut app.session);
+    sync_action_sets(app);
     if !reset.is_empty() {
         repair_invalid(app, &reset);
     }
 }
 
-/// Takes the store's values into the session and reports what its load found: a damaged file
-/// moved aside on the status line; the values reset to defaults, from either source, come back.
+/// Takes the store's values into the session and reports damage or a file too large to load.
+/// Returns the values reset to defaults, from either source.
 #[cfg(not(target_arch = "wasm32"))]
 fn adopt_stored(app: &mut PhotocraftApp) -> Vec<craft::settings::SectionError> {
     let Some((store, report)) = app.services.settings.as_mut() else { return Vec::new() };
     let saved = store.get().clone();
     let mut reset = report.section_errors.clone();
     let moved = report.broken_moved_to.clone();
+    let oversized = matches!(
+        report.read_only.as_ref(),
+        Some(craft::settings::ReadOnlyReason::Unreadable(error)) if error.kind() == std::io::ErrorKind::FileTooLarge
+    );
     reset.extend(app.session.set_saved_prefs(saved).iter().map(prefs::reset_value));
     photocraft_engine::prefs::settle_loaded(store, &app.session);
     if let Some(moved) = moved {
         let template = "Preferences were reset: {error}";
         let error = format!("the settings file was damaged and was kept as {}", moved.display());
         app.ui.status = crate::i18n::fmt(tl!(template), &[("error", &error)]);
+    }
+    if oversized {
+        let id = crate::notices::post(
+            app,
+            "Preferences file is too large",
+            vec![
+                "PhotoCraft is using default settings. Changes to preferences and presets stored in config.toml will not be saved for this session.".into(),
+                "Quit PhotoCraft and move config.toml out of the settings folder, keeping it as a backup. Reopen PhotoCraft to start with a fresh settings file."
+                    .into(),
+            ],
+            crate::notices::Tone::Bad,
+            None,
+        );
+        if let Some(notice) = app.ui.notices.iter_mut().find(|notice| notice.id == id) {
+            notice.sticky = true;
+        }
     }
     reset
 }
@@ -118,6 +166,24 @@ pub(super) fn recovery(app: &mut PhotocraftApp) {
         }
     }
     start_next_recovery(app);
+    ask_about_failed_recovery(app);
+}
+
+/// Once every entry has been tried, asks about the ones that failed, one question at a time: each
+/// stays on disk and fails again at every start unless the user discards it (#22358). Without a
+/// service that can remove an entry there is nothing to offer, and the failure stays a notice.
+fn ask_about_failed_recovery(app: &mut PhotocraftApp) {
+    if app.services.discard_recovery_entry.is_none() {
+        app.prefs_rt.recovery_failed.clear();
+        return;
+    }
+    if app.prefs_rt.recovery_pending.is_some() || !app.prefs_rt.recovery_queue.is_empty() {
+        return;
+    }
+    let Some(failed) = app.prefs_rt.recovery_failed.front() else { return };
+    if crate::dialogs::recovery_failed_prompt::ask(app, &failed.key.clone(), &failed.name.clone(), &failed.error.clone()) {
+        app.prefs_rt.recovery_failed.pop_front();
+    }
 }
 
 fn start_next_recovery(app: &mut PhotocraftApp) {
@@ -150,7 +216,7 @@ fn start_next_recovery(app: &mut PhotocraftApp) {
             },
         );
         match started {
-            Ok(Started::Job(job)) => app.prefs_rt.recovery_pending = Some((job, r.key)),
+            Ok(Started::Job(job)) => app.prefs_rt.recovery_pending = Some((job, r.key, r.name)),
             Ok(Started::Done(v)) => finish_recovery(app, &r.key, &v),
             Err(e) => crate::notices::error(app, format!("{label}: {e}")),
         }
@@ -184,13 +250,16 @@ fn finish_recovery(app: &mut PhotocraftApp, key: &str, v: &Value) {
 /// Recovery uses the existing job polling/progress/cancel path. Its successful result adopts
 /// the original entry on the UI thread, using identity rather than a mutable tab position.
 pub(crate) fn on_recovery_event(app: &mut PhotocraftApp, e: &JobEvent) -> bool {
-    if !app.prefs_rt.recovery_pending.as_ref().is_some_and(|(job, _)| *job == e.id) {
+    if !app.prefs_rt.recovery_pending.as_ref().is_some_and(|(job, ..)| *job == e.id) {
         return false;
     }
-    let Some((_, key)) = app.prefs_rt.recovery_pending.take() else { return false };
+    let Some((_, key, name)) = app.prefs_rt.recovery_pending.take() else { return false };
     match &e.outcome {
         JobOutcome::Done(v) => finish_recovery(app, &key, v),
-        JobOutcome::Failed(err) => crate::notices::error(app, format!("{}: {err}", e.label)),
+        JobOutcome::Failed(err) => {
+            crate::notices::error(app, format!("{}: {err}", e.label));
+            app.prefs_rt.recovery_failed.push_back(super::FailedRecovery { key, name, error: err.to_string() });
+        }
         JobOutcome::Cancelled => {
             // Native bundle decoding cannot stop midway. Cancel admission and the rest of the
             // batch so another large decoder isn't started while this worker finishes.
