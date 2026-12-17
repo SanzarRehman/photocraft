@@ -454,6 +454,8 @@ fn a_click_on_imported_upper_layers_visible_pixels_edits_the_upper_layer() {
     use photocraft_raster::Surface;
 
     let mut app = app();
+    // The contextual task bar floats under the selected type layer and would take these canvas clicks.
+    app.ui.panels.context_task_bar = false;
     let lower = text(&mut app, "Shadow line", 60.0, 200.0);
     let [lx0, ly0, lx1, ly1] = line_box(&mut app, lower, 0);
     let upper = text(&mut app, "Imported", 60.0, 120.0);
@@ -516,6 +518,8 @@ fn with_the_lower_text_open_a_press_on_an_imported_upper_layers_pixels_over_its_
     use photocraft_raster::Surface;
 
     let mut app = app();
+    // The contextual task bar floats under the selected type layer and would take these canvas clicks.
+    app.ui.panels.context_task_bar = false;
     let lower = text(&mut app, "Shadow line", 60.0, 200.0);
     let [lx0, ly0, lx1, ly1] = line_box(&mut app, lower, 0);
     let upper = text(&mut app, "Imported", 60.0, 120.0);
